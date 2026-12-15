@@ -1,0 +1,105 @@
+# Purchases, payments and the outbox relay that publishes ticket events to
+# Kafka. The purchase path holds a connection for the length of its locking
+# transaction, so this service gets the largest share of the database's
+# connections. The totals across all services stay well under what a
+# db.t4g.micro allows (about 80).
+apiVersion: v1
+kind: Service
+metadata:
+  name: ticket-service
+spec:
+  selector:
+    app.kubernetes.io/name: ticket-service
+  ports:
+    - name: http
+      port: 8083
+      targetPort: http
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ticket-service
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: ticket-service
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: ticket-service
+    spec:
+      # Longer than SHUTDOWN_DRAIN_DELAY plus SHUTDOWN_TIMEOUT, so the process
+      # finishes in-flight requests before Kubernetes sends SIGKILL.
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: ticket-service
+          image: eventmaster/ticket-service
+          ports:
+            - name: http
+              containerPort: 8083
+          env:
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: eventmaster
+                  key: DATABASE_URL
+            - name: JWT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: eventmaster
+                  key: JWT_SECRET
+            - name: STRIPE_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: eventmaster
+                  key: STRIPE_SECRET_KEY
+                  optional: true
+            - name: KAFKA_BROKERS
+              valueFrom:
+                configMapKeyRef:
+                  name: eventmaster
+                  key: KAFKA_BROKERS
+            - name: DB_MAX_CONNS
+              value: "20"
+            - name: SHUTDOWN_DRAIN_DELAY
+              valueFrom:
+                configMapKeyRef:
+                  name: eventmaster
+                  key: SHUTDOWN_DRAIN_DELAY
+            - name: SHUTDOWN_TIMEOUT
+              valueFrom:
+                configMapKeyRef:
+                  name: eventmaster
+                  key: SHUTDOWN_TIMEOUT
+          # /health only says the process is up, so a slow database never gets
+          # the pod restarted. /health/ready checks dependencies and takes the
+          # pod out of the Service while they are down (or while it drains).
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 10
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /health/ready
+              port: http
+            periodSeconds: 5
+            failureThreshold: 2
+          resources:
+            requests:
+              cpu: 100m
+              memory: 64Mi
+            limits:
+              memory: 256Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]

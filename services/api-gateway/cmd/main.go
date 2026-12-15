@@ -7,6 +7,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/alsung/event-ticketing-system/services/api-gateway/gateway/exported"
@@ -55,8 +56,16 @@ func main() {
 	}))
 	mux.Handle("/", proxied)
 
-	log.Println("api-gateway listening on :" + port)
-	if err := http.ListenAndServe(":"+port, mux); err != nil {
+	// Behind a shared load balancer the API lives under a path prefix (/api) and
+	// the frontend owns /. Path-based routing on an AWS ALB cannot rewrite the
+	// path, so the gateway strips the prefix itself. Unset locally, where the
+	// gateway has its own port.
+	if prefix := strings.TrimSuffix(os.Getenv("API_PREFIX"), "/"); prefix != "" {
+		mux.Handle(prefix+"/", http.StripPrefix(prefix, proxied))
+		log.Printf("api-gateway: also serving under %s/", prefix)
+	}
+
+	if err := httpx.Serve(httpx.NewServer(port, mux), nil); err != nil {
 		log.Fatal(err)
 	}
 }

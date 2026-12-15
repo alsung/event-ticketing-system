@@ -1,0 +1,18 @@
+# Non-secret settings shared by the services. Secrets live in the `eventmaster`
+# Secret that Terraform creates.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: eventmaster
+data:
+  KAFKA_BROKERS: kafka:9092
+  USER_SERVICE_URL: http://user-service:8081
+  EVENT_SERVICE_URL: http://event-service:8082
+  TICKET_SERVICE_URL: http://ticket-service:8083
+  # Keep a terminating pod serving while the load balancer and kube-proxy stop
+  # sending it traffic. See services/pkg/httpx/serve.go.
+  SHUTDOWN_DRAIN_DELAY: 5s
+  SHUTDOWN_TIMEOUT: 20s
+  # Server Components in the frontend call the gateway directly, inside the
+  # cluster, instead of going back out through the load balancer.
+  GATEWAY_URL: http://api-gateway:8000

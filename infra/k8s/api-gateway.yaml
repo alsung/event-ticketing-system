@@ -1,0 +1,106 @@
+# The single entry point for API traffic. The load balancer sends /api/* here
+# without rewriting the path, so API_PREFIX makes the gateway strip /api itself.
+# The browser and the API share the load balancer's origin, so CORS never
+# applies and CORS_ALLOWED_ORIGINS stays unset.
+apiVersion: v1
+kind: Service
+metadata:
+  name: api-gateway
+  annotations:
+    # The load balancer health-checks pods directly, without the /api prefix.
+    alb.ingress.kubernetes.io/healthcheck-path: /health/ready
+spec:
+  selector:
+    app.kubernetes.io/name: api-gateway
+  ports:
+    - name: http
+      port: 8000
+      targetPort: http
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: api-gateway
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: api-gateway
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: api-gateway
+    spec:
+      # Longer than SHUTDOWN_DRAIN_DELAY plus SHUTDOWN_TIMEOUT, so the process
+      # finishes in-flight requests before Kubernetes sends SIGKILL.
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: api-gateway
+          image: eventmaster/api-gateway
+          ports:
+            - name: http
+              containerPort: 8000
+          env:
+            - name: USER_SERVICE_URL
+              valueFrom:
+                configMapKeyRef:
+                  name: eventmaster
+                  key: USER_SERVICE_URL
+            - name: EVENT_SERVICE_URL
+              valueFrom:
+                configMapKeyRef:
+                  name: eventmaster
+                  key: EVENT_SERVICE_URL
+            - name: TICKET_SERVICE_URL
+              valueFrom:
+                configMapKeyRef:
+                  name: eventmaster
+                  key: TICKET_SERVICE_URL
+            - name: JWT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: eventmaster
+                  key: JWT_SECRET
+            - name: API_PREFIX
+              value: "/api"
+            - name: SHUTDOWN_DRAIN_DELAY
+              valueFrom:
+                configMapKeyRef:
+                  name: eventmaster
+                  key: SHUTDOWN_DRAIN_DELAY
+            - name: SHUTDOWN_TIMEOUT
+              valueFrom:
+                configMapKeyRef:
+                  name: eventmaster
+                  key: SHUTDOWN_TIMEOUT
+          # /health only says the process is up, so a slow database never gets
+          # the pod restarted. /health/ready checks dependencies and takes the
+          # pod out of the Service while they are down (or while it drains).
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 10
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /health/ready
+              port: http
+            periodSeconds: 5
+            failureThreshold: 2
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              memory: 256Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]

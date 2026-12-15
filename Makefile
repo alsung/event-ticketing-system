@@ -1,4 +1,4 @@
-.PHONY: build up up-debug down clean logs ps migrate seed smoke reset go-build go-test go-test-db tidy deps-check load load-idem load-capacity use-fake-payments use-real-payments
+.PHONY: build up up-debug down clean logs ps migrate seed smoke reset go-build go-test go-test-db tidy deps-check load load-idem load-capacity use-fake-payments use-real-payments aws-bootstrap aws-init aws-up aws-deploy aws-url aws-seed aws-load aws-down aws-status
 
 DB_URL ?= postgres://admin:password@localhost:5433/event_ticketing?sslmode=disable
 
@@ -120,3 +120,84 @@ deps-check:
 		fi; \
 	done; \
 	if [ "$$fail" = 1 ]; then echo "shared dependencies diverge"; exit 1; fi
+
+# --- AWS (EKS + RDS, on demand) ---------------------------------------------
+# The cloud stack is meant to exist only while you are using it: `make aws-up`
+# before a demo or load test, `make aws-down` after. See infra/README.md.
+# Needs the AWS CLI (signed in), Terraform 1.10+ and kubectl.
+
+AWS_REGION   ?= us-east-1
+TF_BOOTSTRAP := infra/terraform/bootstrap
+TF_CLUSTER   := infra/terraform/cluster
+K8S_NS       := eventmaster
+# Images are pushed by .github/workflows/images.yml, tagged with the commit
+# SHA. Deploy a specific commit with IMAGE_TAG=<full sha>.
+IMAGE_TAG    ?= latest
+
+## aws-bootstrap: one time per account: state bucket and budget alert (ALERT_EMAIL=you@example.com)
+aws-bootstrap:
+	@test -n "$(ALERT_EMAIL)" || (echo "usage: make aws-bootstrap ALERT_EMAIL=you@example.com"; exit 1)
+	terraform -chdir=$(TF_BOOTSTRAP) init
+	terraform -chdir=$(TF_BOOTSTRAP) apply -var "alert_email=$(ALERT_EMAIL)" -var "region=$(AWS_REGION)"
+
+## aws-init: point the cluster stack at its state bucket
+aws-init:
+	terraform -chdir=$(TF_CLUSTER) init -reconfigure \
+		-backend-config="bucket=eventmaster-tfstate-$$(aws sts get-caller-identity --query Account --output text)"
+
+## aws-up: create the cluster and database, then deploy the app (about 20 minutes)
+aws-up: aws-init
+	terraform -chdir=$(TF_CLUSTER) apply -var "region=$(AWS_REGION)"
+	aws eks update-kubeconfig --region $(AWS_REGION) --name eventmaster
+	@$(MAKE) aws-deploy
+
+## aws-deploy: apply the Kubernetes manifests and wait for everything to be ready
+aws-deploy:
+	@# A Job's pod template is immutable, so the previous migration run goes first.
+	kubectl -n $(K8S_NS) delete job migrate --ignore-not-found
+	kubectl kustomize infra/k8s \
+		| sed -E 's#(ghcr\.io/[^/]+/eventmaster-[a-z-]+):latest#\1:$(IMAGE_TAG)#' \
+		| kubectl apply -f -
+	kubectl -n $(K8S_NS) wait --for=condition=complete job/migrate --timeout=5m
+	kubectl -n $(K8S_NS) rollout status statefulset/kafka --timeout=5m
+	@for d in user-service event-service ticket-service notification-worker api-gateway frontend; do \
+		kubectl -n $(K8S_NS) rollout status deployment/$$d --timeout=5m || exit 1; \
+	done
+	@$(MAKE) --no-print-directory aws-url
+
+## aws-url: print the app's address (the load balancer can take a few minutes to answer)
+aws-url:
+	@host=$$(kubectl -n $(K8S_NS) get ingress eventmaster -o jsonpath='{.status.loadBalancer.ingress[0].hostname}'); \
+	if [ -z "$$host" ]; then echo "load balancer not provisioned yet; rerun make aws-url in a minute"; \
+	else echo "app: http://$$host"; echo "api: http://$$host/api"; fi
+
+## aws-seed: load scripts/seed.sql into RDS (1 event, 50 tickets, demo logins)
+aws-seed:
+	kubectl -n $(K8S_NS) run seed --rm -i --restart=Never --image=postgres:15-alpine \
+		--overrides='{"spec":{"containers":[{"name":"seed","image":"postgres:15-alpine","stdin":true,"stdinOnce":true,"command":["sh","-c","psql \"$$DATABASE_URL\" -v ON_ERROR_STOP=1"],"envFrom":[{"secretRef":{"name":"eventmaster"}}]}]}}' \
+		< scripts/seed.sql
+
+## aws-load: reseed, then run the 100-VU contention test against the load balancer
+aws-load: aws-seed
+	@host=$$(kubectl -n $(K8S_NS) get ingress eventmaster -o jsonpath='{.status.loadBalancer.ingress[0].hostname}'); \
+	test -n "$$host" || (echo "no load balancer address yet"; exit 1); \
+	docker run --rm -i -v "$(PWD)/tests/load:/scripts:ro" -e GATEWAY=http://$$host/api \
+		grafana/k6:latest run /scripts/purchase_contention.js
+
+## aws-down: delete the load balancer, then destroy everything Terraform created
+aws-down: aws-init
+	@# The load balancer was created by a controller in the cluster, not by
+	@# Terraform, so Terraform cannot delete it. Deleting the Ingress makes the
+	@# controller remove it, and --wait holds until it is gone. Left behind, it
+	@# would keep billing and block the VPC from being deleted.
+	-kubectl -n $(K8S_NS) delete ingress eventmaster --ignore-not-found --wait --timeout=5m
+	terraform -chdir=$(TF_CLUSTER) destroy -var "region=$(AWS_REGION)"
+	@$(MAKE) --no-print-directory aws-status
+
+## aws-status: list anything from this project that is still running (and billing)
+aws-status:
+	@echo "EKS clusters:";   aws eks list-clusters --region $(AWS_REGION) --query 'clusters' --output text
+	@echo "RDS instances:";  aws rds describe-db-instances --region $(AWS_REGION) --query 'DBInstances[].DBInstanceIdentifier' --output text
+	@echo "Load balancers:"; aws elbv2 describe-load-balancers --region $(AWS_REGION) --query 'LoadBalancers[].LoadBalancerName' --output text
+	@echo "EC2 instances:";  aws ec2 describe-instances --region $(AWS_REGION) --filters Name=instance-state-name,Values=pending,running --query 'Reservations[].Instances[].InstanceId' --output text
+	@echo "(empty lists mean nothing is billing by the hour)"

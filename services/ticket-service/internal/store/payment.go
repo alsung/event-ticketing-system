@@ -8,7 +8,6 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
-	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // Payment states. Only 'pending' is transient; a payment left there means the
@@ -58,9 +57,15 @@ func InsertPending(ctx context.Context, tx pgx.Tx, p Payment) (uuid.UUID, error)
 	return id, err
 }
 
+// Execer is what MarkStatus needs: satisfied by both *pgxpool.Pool and pgx.Tx,
+// so the payment can be settled on its own or inside a larger transaction.
+type Execer interface {
+	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
+}
+
 // MarkStatus moves a payment to its terminal state and records the real intent
 // id, which is only known once the processor has answered.
-func MarkStatus(ctx context.Context, db *pgxpool.Pool, id uuid.UUID, status, intentID string) error {
+func MarkStatus(ctx context.Context, db Execer, id uuid.UUID, status, intentID string) error {
 	_, err := db.Exec(ctx, `
 		UPDATE payments
 		   SET status = $1,

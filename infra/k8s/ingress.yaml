@@ -1,0 +1,38 @@
+# One internet-facing Application Load Balancer for the whole app, created by
+# the AWS Load Balancer Controller. /api/* goes to the gateway and everything
+# else to the frontend, so the browser sees a single origin.
+#
+# target-type ip registers pod IPs directly (the VPC CNI gives pods VPC
+# addresses), skipping the extra NodePort hop.
+#
+# HTTP only: HTTPS needs a domain name for an ACM certificate. With one, add
+#   alb.ingress.kubernetes.io/certificate-arn: <arn>
+#   alb.ingress.kubernetes.io/listen-ports: '[{"HTTP": 80}, {"HTTPS": 443}]'
+#   alb.ingress.kubernetes.io/ssl-redirect: "443"
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: eventmaster
+  annotations:
+    alb.ingress.kubernetes.io/scheme: internet-facing
+    alb.ingress.kubernetes.io/target-type: ip
+    alb.ingress.kubernetes.io/load-balancer-name: eventmaster
+spec:
+  ingressClassName: alb
+  rules:
+    - http:
+        paths:
+          - path: /api
+            pathType: Prefix
+            backend:
+              service:
+                name: api-gateway
+                port:
+                  name: http
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: frontend
+                port:
+                  name: http

@@ -13,6 +13,14 @@ make down       # Stop all services
 make logs       # Tail all service logs
 ```
 
+### AWS (EKS + RDS, on demand)
+```bash
+make aws-up       # terraform apply + deploy infra/k8s (needs AWS CLI, Terraform 1.10+, kubectl)
+make aws-down     # delete the Ingress (and its ALB), then terraform destroy
+make aws-status   # list anything still billing
+```
+Terraform is in `infra/terraform/{bootstrap,cluster}`, manifests in `infra/k8s` (Kustomize). Never run `aws-up` or `aws-bootstrap` without the owner's go-ahead: they create billable resources. See `infra/README.md`.
+
 ### Running services locally (outside Docker)
 Each service is an independent Go module. Run from the service directory:
 ```bash
@@ -48,7 +56,8 @@ make go-test      # unit tests only; the store integration tests skip
 make go-test-db   # also runs them, against the compose Postgres on :5433
 ```
 
-Coverage is `ticket-service/internal/payments` (unit) and `ticket-service/internal/store`
+Coverage is `ticket-service/internal/payments` (unit), the gateway's CORS middleware (unit),
+`ticket-service/internal/handlers` (purchase integration tests) and `ticket-service/internal/store`
 (integration — these skip unless `TEST_DATABASE_URL` is set, and **CI does not set it**, so a green
 CI run has not exercised them). `tests/smoke/smoke.sh` (via `make smoke`) covers the routes end to end against a
 running stack. See "Not built, and why" in the README before assuming a behaviour is under test.
@@ -130,6 +139,8 @@ Each service loads a `.env` file at startup via `godotenv`. Dev defaults:
 - `DATABASE_URL=postgres://admin:password@localhost:5433/event_ticketing?sslmode=disable`
 - `JWT_SECRET=my_secret_key_123`
 - Gateway additionally needs: `USER_SERVICE_URL`, `EVENT_SERVICE_URL`, `TICKET_SERVICE_URL`
+- Every HTTP service reads `SHUTDOWN_DRAIN_DELAY` (default 0; 5s on Kubernetes) and `SHUTDOWN_TIMEOUT` (default 20s); see `services/pkg/httpx/serve.go`
+- Gateway optionally reads `API_PREFIX` (stripped before routing; `/api` on AWS) and `CORS_ALLOWED_ORIGINS` (comma list; unset means `*`)
 - Ticket-service additionally reads: `STRIPE_SECRET_KEY` (absent → the fake provider runs, which keeps the stack usable without a Stripe account), `KAFKA_BROKERS`, `DB_MAX_CONNS`
 
 A missing `.env` is treated as normal — configuration falls back to the environment, which is how

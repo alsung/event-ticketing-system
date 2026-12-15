@@ -42,3 +42,11 @@ func Default() Provider {
 	})
 	return defaultProvider
 }
+
+// SetDefault replaces the process-wide provider. It exists for handler tests,
+// which cannot inject a provider until the handlers become structs; nothing in
+// production calls it.
+func SetDefault(p Provider) {
+	defaultOnce.Do(func() {})
+	defaultProvider = p
+}

@@ -27,6 +27,12 @@ func Live() http.HandlerFunc {
 // this fails, without killing the process.
 func Ready(checks map[string]Check) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		// A draining process is still healthy but must not receive new work.
+		if Draining() {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "draining"})
+			return
+		}
+
 		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
 		defer cancel()
 

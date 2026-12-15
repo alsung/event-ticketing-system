@@ -47,7 +47,11 @@ func main() {
 	if err := outbox.WaitForTopics(relayCtx); err != nil {
 		log.Printf("kafka: %v; the relay will retry as it polls", err)
 	}
-	go outbox.NewRelay().Run(relayCtx)
+	relayDone := make(chan struct{})
+	go func() {
+		defer close(relayDone)
+		outbox.NewRelay().Run(relayCtx)
+	}()
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", httpx.Live())
@@ -67,8 +71,14 @@ func main() {
 
 	handlerWithMiddleware := httpx.Logging(mux)
 
-	log.Println("ticket-service listening on :" + port)
-	if err := http.ListenAndServe(":"+port, handlerWithMiddleware); err != nil {
+	// The relay stops after the HTTP server has drained, so outbox rows written
+	// by the last in-flight purchases still get a chance to publish. Anything it
+	// misses stays in the outbox and the next pod publishes it.
+	stopRelayAndWait := func() {
+		stopRelay()
+		<-relayDone
+	}
+	if err := httpx.Serve(httpx.NewServer(port, handlerWithMiddleware), stopRelayAndWait); err != nil {
 		log.Fatal(err)
 	}
 }

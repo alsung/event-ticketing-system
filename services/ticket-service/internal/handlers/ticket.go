@@ -138,26 +138,7 @@ func PurchaseTicket(w http.ResponseWriter, r *http.Request) {
 			AmountCents: priceCents,
 			Currency:    "usd",
 		})
-		if err != nil {
-			return err
-		}
-
-		// The event goes into the outbox inside this transaction, not published
-		// to Kafka here. Postgres and Kafka share no transaction, so producing
-		// directly would be a dual write: commit-then-produce loses the event if
-		// this process dies in between, and produce-then-commit announces a
-		// purchase that may roll back. Writing the intent-to-publish alongside
-		// the state change makes the pair atomic; a relay does the producing.
-		return outbox.Enqueue(ctx, tx, outbox.TopicTicketPurchased, ticketID,
-			outbox.TicketPurchased{
-				MessageID:   uuid.New(),
-				EventType:   outbox.TopicTicketPurchased,
-				TicketID:    ticketID,
-				EventID:     req.EventID,
-				UserID:      userID,
-				AmountCents: priceCents,
-				OccurredAt:  time.Now().UTC(),
-			})
+		return err
 	})
 
 	if err != nil {
@@ -216,15 +197,44 @@ func PurchaseTicket(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Settling the payment row is deliberately not fatal. The customer has been
-	// charged and holds the ticket; failing the request here would tell them the
-	// purchase did not happen when it did. The row stays 'pending' for
-	// reconciliation instead.
-	if db, err := database.Pool(ctx); err == nil {
-		if err := store.MarkStatus(ctx, db, paymentID, store.PaymentSucceeded, charge.ProviderID); err != nil {
-			log.Printf("charge %s succeeded but marking payment %s failed: %v",
-				charge.ProviderID, paymentID, err)
+	// Settle the payment and announce the purchase in one transaction.
+	//
+	// The ticket.purchased event used to be written in the claim transaction
+	// above, which commits before the card is charged. A declined card then
+	// released the seat but left the event in the outbox, and the worker sent a
+	// purchase confirmation for a purchase that never happened. Writing the
+	// event here, atomically with the payment moving to 'succeeded', means the
+	// event exists if and only if the money moved.
+	//
+	// Settling is deliberately not fatal. The customer has been charged and
+	// holds the ticket; failing the request here would tell them the purchase
+	// did not happen when it did. If this transaction fails, the payment stays
+	// 'pending' with no event, which is exactly the state reconciliation looks
+	// for: check the intent with Stripe, then settle and enqueue together.
+	err = database.InTx(ctx, pgx.TxOptions{}, func(tx pgx.Tx) error {
+		if err := store.MarkStatus(ctx, tx, paymentID, store.PaymentSucceeded, charge.ProviderID); err != nil {
+			return err
 		}
+		// The event goes into the outbox inside this transaction, not published
+		// to Kafka here. Postgres and Kafka share no transaction, so producing
+		// directly would be a dual write: commit-then-produce loses the event if
+		// this process dies in between, and produce-then-commit announces a
+		// purchase that may roll back. Writing the intent-to-publish alongside
+		// the state change makes the pair atomic; a relay does the producing.
+		return outbox.Enqueue(ctx, tx, outbox.TopicTicketPurchased, ticketID,
+			outbox.TicketPurchased{
+				MessageID:   uuid.New(),
+				EventType:   outbox.TopicTicketPurchased,
+				TicketID:    ticketID,
+				EventID:     req.EventID,
+				UserID:      userID,
+				AmountCents: priceCents,
+				OccurredAt:  time.Now().UTC(),
+			})
+	})
+	if err != nil {
+		log.Printf("charge %s succeeded but settling payment %s failed: %v",
+			charge.ProviderID, paymentID, err)
 	}
 
 	w.Header().Set("Content-Type", "application/json")

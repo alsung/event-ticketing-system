@@ -57,8 +57,7 @@ func main() {
 
 	handlerWithMiddleware := httpx.Logging(mux)
 
-	log.Println("event-service listening on :" + port)
-	if err := http.ListenAndServe(":"+port, handlerWithMiddleware); err != nil {
+	if err := httpx.Serve(httpx.NewServer(port, handlerWithMiddleware), nil); err != nil {
 		log.Fatal(err)
 	}
 }

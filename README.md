@@ -19,6 +19,7 @@ consistent. Most of this document is about how that is done and why.
 | **2** | Stripe charge/refund with idempotency keys | ✅ Complete |
 | **3** | Kafka async flows via transactional outbox | ✅ Complete |
 | **4** | Frontend purchase/cancel flows + search | ✅ Complete |
+| **5** | AWS deploy: Terraform, EKS, RDS, on demand | 🔧 Built, not yet run against AWS |
 
 Phase detail, including acceptance criteria, is in [Delivery Phases](#delivery-phases).
 
@@ -248,7 +249,7 @@ write an outbox row inside their transaction, and both are the reason the rest o
 
 | Service | Owns | Notes |
 |---|---|---|
-| **api-gateway** | Edge concerns | Sole entry point for the browser. CORS, JWT verification, request logging, prefix routing (`/users`, `/events`, `/organizer`, `/tickets`). Forwards the full path unchanged. |
+| **api-gateway** | Edge concerns | Sole entry point for the browser. CORS, JWT verification, request logging, prefix routing (`/users`, `/events`, `/organizer`, `/tickets`). Forwards the full path unchanged, after stripping `API_PREFIX` when one is set (the AWS load balancer sends `/api/*` here). |
 | **user-service** | Identity | Registration (bcrypt), login, JWT issuance (`user_id`, `email`, `exp`). Authority lives in `users.role` — `attendee`, `organizer` or `admin`. |
 | **event-service** | Catalog + organisers | Event creation, listing, detail, ranked full-text search, and ownership-scoped organiser management with per-event sales aggregates. |
 | **ticket-service** | Inventory + money | The critical path: minting inventory, the purchase transaction, cancellation/refund, QR receipts, and the outbox relay. |
@@ -1029,6 +1030,40 @@ of Phase 2, was unusable from a browser.**
 These three are repeated in [Not built, and why](#not-built-and-why) alongside everything else
 outstanding; that section is the complete list.
 
+### Phase 5 — AWS deploy 🔧
+
+The same stack on Amazon EKS and RDS, as Terraform and Kubernetes manifests, built to be created
+for a demo or a load test and destroyed afterwards. Everything is in [`infra/`](infra/README.md),
+including costs and the run book; this is the summary.
+
+- [x] Terraform in two stacks: `bootstrap` (state bucket, budget alert; kept) and `cluster` (VPC,
+      EKS, managed arm64 node group, add-ons, AWS Load Balancer Controller via Pod Identity, RDS
+      Postgres, the app's Secret; destroyed after each session)
+- [x] No NAT gateway: nodes in public subnets behind security groups, RDS in private subnets with
+      no internet route
+- [x] Kustomize manifests: probes split into liveness and readiness, non-root read-only containers,
+      per-service connection caps sized to a db.t4g.micro, a migration Job, Kafka as a one-broker
+      StatefulSet, one ALB serving the frontend at `/` and the API at `/api`
+- [x] Images built natively or cross-compiled for arm64 in GitHub Actions and pushed to GHCR
+- [x] Graceful shutdown and server timeouts in every service, with a drain delay so a rolling
+      deploy drops no requests
+- [x] Origin allowlist for CORS (`CORS_ALLOWED_ORIGINS`); unset keeps the old wildcard
+- [x] `make aws-up` / `aws-down` / `aws-status`, with the load balancer deleted before
+      `terraform destroy` so nothing is left billing
+- [ ] Run it against a real account and record the k6 numbers through the load balancer
+- [ ] HTTPS (needs a domain for an ACM certificate)
+
+#### A bug the deploy work found
+
+**A declined card still announced a purchase.** The purchase handler enqueued `ticket.purchased`
+in the same transaction that claimed the seat, which commits *before* the charge so that no
+database lock is held across the call to Stripe. When the card was then declined, the claim was
+undone, but the event was already committed: the relay published it, and the worker recorded a
+confirmation for a ticket nobody bought. The event is now written in the transaction that settles
+a successful charge, together with marking the payment succeeded, so an event exists if and only
+if money moved. Two integration tests cover it, one per outcome
+(`ticket-service/internal/handlers/purchase_test.go`).
+
 ## Running it
 
 ### Full stack
@@ -1056,6 +1091,17 @@ make tidy           # go mod tidy in every module
 make deps-check     # fail if shared dependency versions diverge
 make migrate        # apply migrations without restarting the stack
 ```
+
+### On AWS
+
+```bash
+make aws-bootstrap ALERT_EMAIL=you@example.com   # once per account
+make aws-up         # about 20 minutes
+make aws-seed && make aws-url
+make aws-down && make aws-status                 # always, when done
+```
+
+Prerequisites, costs and how the pieces fit are in [infra/README.md](infra/README.md).
 
 The load targets swap ticket-service onto the fake payment provider automatically;
 `make use-real-payments` puts the Stripe path back.
@@ -1137,7 +1183,7 @@ not yet exist.
 | Gap | Why it is not done |
 |---|---|
 | **CI runs no database.** The three `store` integration tests skip unless `TEST_DATABASE_URL` is set, and the workflow never sets it — so CI is green while the concurrency and payment logic is untested there. `make go-test-db` runs them locally against the compose Postgres. | About fifteen minutes: add a `postgres:15` service container and the env var. Deferred only because it was found in the same audit as the items above. |
-| **No handler or end-to-end Go tests.** Coverage is the `payments` package (7 tests) and the `store` package (3 integration tests). | The `tests/smoke/smoke.sh` suite (`make smoke`) covers the routes end to end at the HTTP level, which is where the value was for the money; Go-level route tests were never the gap. |
+| **Few handler or end-to-end Go tests.** Coverage is the `payments` package (7 tests), the `store` package (3 integration tests), two purchase-handler integration tests and the gateway's CORS tests. | The `tests/smoke/smoke.sh` suite (`make smoke`) covers the routes end to end at the HTTP level, which is where the value was for the money; Go-level route tests were never the gap. |
 | **No frontend tests.** | Deliberate. The frontend is a demonstration surface, and its correctness is checked by the browser walkthrough and by `npm run build` in CI. |
 
 ### Operations
@@ -1147,7 +1193,6 @@ correctness under contention rather than production readiness.
 
 | Gap | Why it is not done |
 |---|---|
-| **No graceful shutdown, and no server timeouts.** All four services call `http.ListenAndServe` directly, so there is no `ReadTimeout`, `WriteTimeout` or `IdleTimeout`, and a `SIGTERM` kills in-flight requests. | The most pointed omission on this list, given the thesis: a deploy during a purchase can kill the request between the Stripe charge and the settling write — the exact window reconciliation is meant to cover. About 45 minutes for all four services. |
 | **No rate limiting** on `/tickets/purchase` or `/users/login`. | The load tests want an unthrottled path, and no limiter was needed to answer the questions this project set out to answer. |
 | **No structured logging or request ids.** Standard `log` throughout; a single purchase cannot be traced across the gateway, ticket-service, relay and worker. | `log/slog` plus an id threaded from the gateway is about an hour. Not done. |
 | **No metrics or tracing.** No `/metrics`, no OpenTelemetry. The capacity numbers come from k6 and from `DB_MAX_CONNS` experiments rather than from instrumentation. | Enough to find the bottleneck was a controlled experiment, so instrumentation never became the blocker. |
@@ -1156,13 +1201,21 @@ correctness under contention rather than production readiness.
 
 | Gap | Why it is not done |
 |---|---|
-| **`Access-Control-Allow-Origin: *`** at the gateway (`cors.go:9`), with `Authorization` and `Idempotency-Key` allowed. | Wildcard is workable here because the JWT travels as a header from `localStorage` rather than as a cookie, so the browser's credential rules do not apply — but an env-driven origin allowlist is the correct posture and is a one-line change. Left as-is for local development convenience. |
 | **JWT in `localStorage`.** | See below; a deliberate simplification rather than an oversight. |
 | No secret scanning, no dependency vulnerability gate in CI. | Dependabot and a `govulncheck` step are the obvious additions. Not configured. |
 
 Verified clean, for the record: no `.env` file is tracked, no live Stripe key appears anywhere in
 the repository (the `sk_` matches are a guard that refuses live keys, plus dummy strings in a test),
 and passwords are bcrypt digests.
+
+### Closed since the audit
+
+- **Graceful shutdown and server timeouts** (Phase 5). Every service now stops accepting
+  connections on `SIGTERM`, drains in-flight requests, and sets read, write and idle timeouts;
+  ticket-service also stops its outbox relay before exiting.
+- **CORS origin allowlist** (Phase 5). `CORS_ALLOWED_ORIGINS` restricts the gateway to listed
+  origins; unset keeps the wildcard for local development. On AWS the browser and API share one
+  origin, so CORS does not apply there at all.
 
 ## Known simplifications
 

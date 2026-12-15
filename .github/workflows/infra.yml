@@ -1,0 +1,62 @@
+name: Infra
+
+# Static checks for the AWS deploy. Nothing here talks to AWS: `terraform
+# validate` runs without a backend or credentials, and the Kubernetes manifests
+# are checked against the API schemas offline.
+
+on:
+  push:
+    branches: [master, aws-deploy]
+    paths:
+      - "infra/**"
+      - ".github/workflows/infra.yml"
+  pull_request:
+    paths:
+      - "infra/**"
+      - ".github/workflows/infra.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  terraform:
+    name: Terraform fmt and validate
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        stack: [bootstrap, cluster]
+    defaults:
+      run:
+        working-directory: infra/terraform/${{ matrix.stack }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "~1.10"
+
+      - run: terraform fmt -check -diff
+      - run: terraform init -backend=false -input=false
+      - run: terraform validate
+
+  kubernetes:
+    name: Kubernetes manifests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.25"
+          cache: false
+
+      - name: Install kubeconform
+        run: go install github.com/yannh/kubeconform/cmd/kubeconform@v0.6.7
+
+      - name: Render and validate
+        # -strict rejects unknown fields, which catches a misindented key that
+        # would otherwise be silently dropped.
+        run: |
+          kubectl kustomize infra/k8s > rendered.yaml
+          "$(go env GOPATH)/bin/kubeconform" -strict -summary rendered.yaml

@@ -1,0 +1,49 @@
+# Applied with `make aws-deploy`, which sets the image tag. The namespace and
+# the `eventmaster` Secret (DATABASE_URL, JWT_SECRET, STRIPE_SECRET_KEY) are
+# created by Terraform, because only Terraform knows the generated values.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: eventmaster
+
+labels:
+  - pairs:
+      app.kubernetes.io/part-of: eventmaster
+    includeSelectors: false
+
+resources:
+  - config.yaml
+  - kafka.yaml
+  - migrate-job.yaml
+  - user-service.yaml
+  - event-service.yaml
+  - ticket-service.yaml
+  - notification-worker.yaml
+  - api-gateway.yaml
+  - frontend.yaml
+  - ingress.yaml
+
+# Images are built and pushed by .github/workflows/images.yml. `make
+# aws-deploy` replaces `latest` with the commit SHA it deploys.
+images:
+  - name: eventmaster/api-gateway
+    newName: ghcr.io/alsung/eventmaster-api-gateway
+    newTag: latest
+  - name: eventmaster/user-service
+    newName: ghcr.io/alsung/eventmaster-user-service
+    newTag: latest
+  - name: eventmaster/event-service
+    newName: ghcr.io/alsung/eventmaster-event-service
+    newTag: latest
+  - name: eventmaster/ticket-service
+    newName: ghcr.io/alsung/eventmaster-ticket-service
+    newTag: latest
+  - name: eventmaster/notification-worker
+    newName: ghcr.io/alsung/eventmaster-notification-worker
+    newTag: latest
+  - name: eventmaster/migrate
+    newName: ghcr.io/alsung/eventmaster-migrate
+    newTag: latest
+  - name: eventmaster/frontend
+    newName: ghcr.io/alsung/eventmaster-frontend
+    newTag: latest

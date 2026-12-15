@@ -1,0 +1,124 @@
+name: Images
+
+# Builds the container images the Kubernetes deploy runs and pushes them to the
+# GitHub Container Registry, which is free for a public repository. Every image
+# is tagged with the commit SHA (what deploys pin to) and `latest`.
+#
+# The EKS nodes are Graviton (arm64), so every image has an arm64 build. The Go
+# images and the migration image are also built for amd64, which costs nothing:
+# the Dockerfiles cross-compile on the runner instead of emulating.
+
+on:
+  push:
+    branches: [master, aws-deploy]
+    paths:
+      - "services/**"
+      - "frontend/**"
+      - "db/**"
+      - ".github/workflows/images.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  REGISTRY: ghcr.io
+
+jobs:
+  go-and-migrate:
+    name: ${{ matrix.image }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: api-gateway
+            context: services
+            dockerfile: services/api-gateway/Dockerfile
+          - image: user-service
+            context: services
+            dockerfile: services/user-service/Dockerfile
+          - image: event-service
+            context: services
+            dockerfile: services/event-service/Dockerfile
+          - image: ticket-service
+            context: services
+            dockerfile: services/ticket-service/Dockerfile
+          - image: notification-worker
+            context: services
+            dockerfile: services/ticket-service/Dockerfile.worker
+          - image: migrate
+            context: db
+            dockerfile: db/Dockerfile
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ github.repository_owner }}/eventmaster-${{ matrix.image }}
+          tags: |
+            type=sha,format=long,prefix=
+            type=raw,value=latest
+
+      - uses: docker/build-push-action@v6
+        with:
+          context: ${{ matrix.context }}
+          file: ${{ matrix.dockerfile }}
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=${{ matrix.image }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.image }}
+
+  frontend:
+    name: frontend
+    # `next build` cannot be cross-compiled the way Go can, and building it
+    # under QEMU is slow. GitHub's arm64 runners are free for public
+    # repositories, so build natively there.
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ github.repository_owner }}/eventmaster-frontend
+          tags: |
+            type=sha,format=long,prefix=
+            type=raw,value=latest
+
+      - uses: docker/build-push-action@v6
+        with:
+          context: frontend/event-ticketing-frontend
+          platforms: linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            NEXT_PUBLIC_GATEWAY_URL=/api
+            NEXT_PUBLIC_STRIPE_PUBLISHABLE_KEY=${{ vars.STRIPE_PUBLISHABLE_KEY }}
+          cache-from: type=gha,scope=frontend
+          cache-to: type=gha,mode=max,scope=frontend
